@@ -55,6 +55,8 @@ $script:MPVCmdFile = $null
 $script:MPVPipeName = $null
 $script:MPVDuration = 0
 $script:IsRunning = $false
+# 批量切片状态
+$script:BatchFolder = $null
 
 # ---------- 查找 ffmpeg / mpv ----------
 function Find-FFmpeg {
@@ -205,6 +207,8 @@ $xaml = @'
                     <RadioButton x:Name="RdoAudio" Content="🔊 提取音频" IsChecked="True"
                                 GroupName="Mode" Foreground="#FFFFFF" Margin="0,0,20,0"/>
                     <RadioButton x:Name="RdoVideo" Content="✂️ 提取视频片段"
+                                GroupName="Mode" Foreground="#FFFFFF" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="RdoBatch" Content="🗂️ 批量切片"
                                 GroupName="Mode" Foreground="#FFFFFF"/>
                 </StackPanel>
             </StackPanel>
@@ -399,6 +403,35 @@ $xaml = @'
             </Grid>
         </Border>
 
+        <!-- 批量切片面板 -->
+        <Border Grid.Row="4" x:Name="PanelBatch" Background="#252525" CornerRadius="6" Padding="12,18" Margin="0,0,0,8" Visibility="Collapsed">
+            <StackPanel>
+                <TextBlock Text="🗂️ 批量切片" Foreground="#CCCCCC" FontWeight="Bold" Margin="0,0,0,6"/>
+                <TextBlock Text="选择一个文件夹，然后在下面输入切片配置。每个视频占一段：第一行是视频名称，下面每行是一对起止时间（可多个，用空白或逗号分隔）。输出到被切视频同级目录下的切片文件夹。" Foreground="#888888" FontSize="11" Margin="0,0,0,10" TextWrapping="Wrap"/>
+
+                <!-- 文件夹选择 -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="📁 文件夹:" Foreground="#CCCCCC" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox Grid.Column="1" x:Name="TxtBatchFolder" IsReadOnly="True" Background="#2D2D2D" Foreground="#D4D4D4"
+                            BorderBrush="#555" VerticalAlignment="Center" Height="28" Text="未选择文件夹"/>
+                    <Button Grid.Column="2" x:Name="BtnBatchBrowse" Content="浏览" Width="60" Height="28"
+                            Margin="6,0,0,0" Background="#0E639C" Foreground="White" BorderBrush="#0E639C"/>
+                </Grid>
+
+                <!-- 切片配置 -->
+                <TextBlock Text="📝 切片配置（示例：第一行视频名，后面每行 开始,结束 的时间对）" Foreground="#CCCCCC" Margin="0,0,0,4"/>
+                <TextBox x:Name="TxtBatchConfig" AcceptsReturn="True" TextWrapping="NoWrap"
+                        VerticalScrollBarVisibility="Auto" Height="200"
+                        Background="#1E1E1E" Foreground="#D4D4D4" BorderBrush="#555"
+                        FontFamily="Consolas" FontSize="12" Margin="0,0,0,8"
+                        Text="s8&#x0a;001250,001447   002640,002830   004337,004440"/>
+                <TextBlock x:Name="TxtBatchHint" Text="时间格式支持：001250（6位=时:分:秒）、0717（4位=分:秒）、00:12:50 等。" Foreground="#888888" FontSize="11" Margin="0,0,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
+
         <!-- 输出目录 -->
         <Grid Grid.Row="5" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
@@ -471,6 +504,11 @@ $script:panelAudio = $ui.FindName("PanelAudio")
 $script:panelVideo = $ui.FindName("PanelVideo")
 $script:rdoAudio = $ui.FindName("RdoAudio")
 $script:rdoVideo = $ui.FindName("RdoVideo")
+$script:rdoBatch = $ui.FindName("RdoBatch")
+$script:panelBatch = $ui.FindName("PanelBatch")
+$script:txtBatchFolder = $ui.FindName("TxtBatchFolder")
+$script:txtBatchConfig = $ui.FindName("TxtBatchConfig")
+$script:txtBatchHint = $ui.FindName("TxtBatchHint")
 $script:txtStartTime = $ui.FindName("TxtStartTime")
 $script:txtEndTime = $ui.FindName("TxtEndTime")
 $script:txtOutputName = $ui.FindName("TxtOutputName")
@@ -622,9 +660,21 @@ function Update-ScaleHint {
 
 # ---------- 模式切换 ----------
 function Switch-Mode {
-    $isAudio = $script:rdoAudio.IsChecked
-    $script:panelAudio.Visibility = if ($isAudio) { "Visible" } else { "Collapsed" }
-    $script:panelVideo.Visibility = if ($isAudio) { "Collapsed" } else { "Visible" }
+    if ($script:rdoBatch.IsChecked) {
+        $script:panelAudio.Visibility = "Collapsed"
+        $script:panelVideo.Visibility = "Collapsed"
+        $script:panelBatch.Visibility = "Visible"
+    }
+    elseif ($script:rdoAudio.IsChecked) {
+        $script:panelAudio.Visibility = "Visible"
+        $script:panelVideo.Visibility = "Collapsed"
+        $script:panelBatch.Visibility = "Collapsed"
+    }
+    else {
+        $script:panelAudio.Visibility = "Collapsed"
+        $script:panelVideo.Visibility = "Visible"
+        $script:panelBatch.Visibility = "Collapsed"
+    }
 }
 
 # ---------- 刷新列表 ----------
@@ -654,9 +704,11 @@ function Add-Range {
         }
         $outName = $script:txtOutputName.Text.Trim()
         if (-not $outName) {
+            # 默认命名: 视频名称_[start]_[end] (start/end 去掉冒号)
             $baseName = [System.IO.Path]::GetFileNameWithoutExtension($script:SelectedFile)
-            $idx = $script:TimeRanges.Count + 1
-            $outName = "${baseName}_clip$idx"
+            $s = ($script:txtStartTime.Text.Trim() -replace ':', '')
+            $e = ($script:txtEndTime.Text.Trim() -replace ':', '')
+            $outName = "${baseName}_[$s]_[$e]"
         }
         [void]$script:TimeRanges.Add(@{
                 Start      = & $script:fnConvertToTimeString $start
@@ -813,6 +865,9 @@ function Execute-VideoExtract {
         & $script:fnWriteLog "输出格式: 视频 (原格式)" -Type Info
     }
 
+    # 源文件基础名（不含扩展名），用于默认命名 视频名称_[start]_[end]
+    $srcBase = [System.IO.Path]::GetFileNameWithoutExtension($script:SelectedFile)
+
     for ($i = 0; $i -lt $total; $i++) {
         $range = $script:TimeRanges[$i]
         if ($isGif) {
@@ -822,11 +877,20 @@ function Execute-VideoExtract {
             $ext = [System.IO.Path]::GetExtension($script:SelectedFile)
             if (-not $ext) { $ext = ".mp4" }
         }
-        $outPath = Join-Path $clipDir "$($range.OutputName)$ext"
+        # 命名规则: 优先用用户填的 OutputName; 否则用「视频名称_[start]_[end]」
+        if ($range.OutputName) {
+            $outName = $range.OutputName
+        }
+        else {
+            $s = ($range.Start -replace ':', '')
+            $e = ($range.End -replace ':', '')
+            $outName = "${srcBase}_[$s]_[$e]"
+        }
+        $outPath = Join-Path $clipDir "$outName$ext"
         $finalPath = & $script:fnResolveFileConflict $outPath
         if (-not $finalPath) { continue }
 
-        & $script:fnWriteLog "[$($i+1)/$total] $($range.OutputName): $($range.Start) -> $($range.End)" -Type Info
+        & $script:fnWriteLog "[$($i+1)/$total] ${outName}: $($range.Start) -> $($range.End)" -Type Info
 
         if ($isGif) {
             # GIF 动图: palettegen + paletteuse 生成高质量调色板 (单条 filtergraph)
@@ -879,6 +943,212 @@ function Execute-VideoExtract {
     $script:txtProgress.Text = if ($failed -eq 0) { "全部完成" } else { "部分失败" }
 }
 
+# ---------- 选择批量切片文件夹 ----------
+function Select-BatchFolder {
+    try {
+        $dlg = New-Object Microsoft.WindowsAPICodePack.Dialogs.CommonOpenFileDialog
+        $dlg.Title = "选择视频所在文件夹"
+        $dlg.IsFolderPicker = $true
+        $dlg.InitialDirectory = [Environment]::GetFolderPath("Desktop")
+        if ($dlg.ShowDialog() -eq [Microsoft.WindowsAPICodePack.Dialogs.CommonFileDialogResult]::Ok) {
+            $script:BatchFolder = $dlg.FileName
+            $script:txtBatchFolder.Text = $dlg.FileName
+            & $script:fnWriteLog "已选择文件夹: $($dlg.FileName)" -Type Info
+        }
+    }
+    catch {
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = "选择视频所在文件夹"
+        if ($dlg.ShowDialog() -eq "OK") {
+            $script:BatchFolder = $dlg.SelectedPath
+            $script:txtBatchFolder.Text = $dlg.SelectedPath
+            & $script:fnWriteLog "已选择文件夹: $($dlg.SelectedPath)" -Type Info
+        }
+    }
+}
+
+# ---------- 解析批量切片配置 ----------
+# 输入示例:
+#   s8
+#   001250,001447   002640,002830   004337,004440
+# 返回数组: @( @{ Name='s8'; Ranges=@(@{Start=...;End=...;StartSec=...;EndSec=...}, ...) }, ... )
+function Parse-BatchConfig {
+    param([string]$Text)
+    $result = [System.Collections.ArrayList]::new()
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $result }
+
+    # ★ 把全角逗号(，)统一替换为半角逗号(,)，兼容用户中文输入习惯
+    $Text = $Text -replace '，', ','
+    # ★ 把逗号后紧跟的空白去掉（如 "002527, 002534" -> "002527,002534"），
+    #   这样后续按空白分割时间对时，不会把一对时间误切成两个孤立 token。
+    $Text = $Text -replace ',\s+', ','
+
+    $lines = $Text -split "`r?`n" | ForEach-Object { $_.Trim() }
+    $current = $null
+    foreach ($line in $lines) {
+        if ($line -eq '') { continue }
+        # 判断是「视频名」还是「时间对」行：
+        # 时间对行含逗号，视频名行不含逗号
+        if ($line -notmatch ',') {
+            # 视频名行（也可能带扩展名，如 s8.mp4，去掉扩展名）
+            $name = $line
+            # 去掉文件扩展名（如果用户写的是 s8.mkv）
+            $ext = [System.IO.Path]::GetExtension($name)
+            if ($ext) { $name = [System.IO.Path]::GetFileNameWithoutExtension($name) }
+            $current = @{ Name = $name; Ranges = [System.Collections.ArrayList]::new() }
+            [void]$result.Add($current)
+        }
+        else {
+            if (-not $current) { continue }
+            # ★ 时间对行：先用空白分割成多个「时间对」chunk（每对形如 "start,end"），
+            #   再按逗号把每个 chunk 拆成 start 和 end。
+            #   （逗号后的空格已在函数开头统一去除，所以这里按空白分割不会拆散一对时间。）
+            $chunks = @($line -split '\s+' | Where-Object { $_ -ne '' })
+            foreach ($chunk in $chunks) {
+                $parts = @($chunk -split ',')
+                if ($parts.Count -ne 2) {
+                    & $script:fnWriteLog "跳过无效时间对: '$chunk'" -Type Warning
+                    continue
+                }
+                $startStr = $parts[0].Trim()
+                $endStr = $parts[1].Trim()
+                try {
+                    $startSec = & $script:fnConvertToSeconds $startStr
+                    $endSec = & $script:fnConvertToSeconds $endStr
+                    if ($endSec -le $startSec) {
+                        & $script:fnWriteLog "跳过无效片段(结束<=开始): $startStr -> $endStr" -Type Warning
+                        continue
+                    }
+                    [void]$current.Ranges.Add(@{
+                            Start    = & $script:fnConvertToTimeString $startSec
+                            End      = & $script:fnConvertToTimeString $endSec
+                            StartSec = $startSec
+                            EndSec   = $endSec
+                        })
+                }
+                catch {
+                    & $script:fnWriteLog "跳过无效时间 '$startStr/$endStr': $_" -Type Warning
+                }
+            }
+        }
+    }
+    return $result
+}
+
+# ---------- 在文件夹中查找指定名称的视频文件 ----------
+# 匹配规则: 文件名(不含扩展名)精确等于 Name，或文件名以 Name 开头(如 s8、s8_xxx)
+function Find-VideoByName {
+    param([string]$Folder, [string]$Name)
+    $videos = @(Get-ChildItem -LiteralPath $Folder -File | Where-Object {
+            $_.Extension.ToLower() -in @('.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v', '.ts')
+        })
+    # 优先精确匹配（不含扩展名）
+    $exact = $videos | Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -eq $Name } | Select-Object -First 1
+    if ($exact) { return $exact }
+    # 其次前缀匹配
+    $prefix = $videos | Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -like "$Name*" } | Select-Object -First 1
+    if ($prefix) { return $prefix }
+    return $null
+}
+
+# ---------- 批量切片执行 ----------
+function Execute-BatchSlice {
+    if (-not $script:BatchFolder -and -not $script:txtBatchFolder.Text.Trim()) {
+        & $script:fnWriteLog "请先选择文件夹" -Type Warning
+        return
+    }
+    $folder = $script:txtBatchFolder.Text.Trim()
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
+        & $script:fnWriteLog "文件夹不存在: $folder" -Type Error
+        return
+    }
+
+    $configs = @(& $script:fnParseBatchConfig $script:txtBatchConfig.Text)
+    if ($configs.Count -eq 0) {
+        & $script:fnWriteLog "未解析到有效的切片配置" -Type Warning
+        return
+    }
+
+    # 过滤掉没有时间对的视频
+    $validConfigs = @($configs | Where-Object { $_.Ranges.Count -gt 0 })
+    if ($validConfigs.Count -eq 0) {
+        & $script:fnWriteLog "配置中没有有效的时间片段" -Type Warning
+        return
+    }
+
+    # 统计总片段数
+    $totalSlices = 0
+    foreach ($c in $validConfigs) { $totalSlices += $c.Ranges.Count }
+    & $script:fnWriteLog "========== 开始批量切片 (共 $($validConfigs.Count) 个视频, $totalSlices 个片段) ==========" -Type Info
+
+    $done = 0
+    $success = 0
+    $failed = 0
+
+    foreach ($cfg in $validConfigs) {
+        $video = & $script:fnFindVideoByName -Folder $folder -Name $cfg.Name
+        if (-not $video) {
+            & $script:fnWriteLog "✗ 未找到视频 '$($cfg.Name)'，跳过 $($cfg.Ranges.Count) 个片段" -Type Warning
+            $failed += $cfg.Ranges.Count
+            $done += $cfg.Ranges.Count
+            continue
+        }
+
+        $videoPath = $video.FullName
+        $videoBase = [System.IO.Path]::GetFileNameWithoutExtension($video.Name)
+        $videoExt = $video.Extension
+        & $script:fnWriteLog "视频: $($video.Name) -> $($cfg.Ranges.Count) 个片段" -Type Info
+
+        # 输出目录：当前被切视频的同一级别（即视频所在目录）下创建切片子目录
+        $videoDir = $video.DirectoryName
+        $sliceDir = Join-Path $videoDir ("${videoBase}_slices")
+        if (-not (Test-Path -LiteralPath $sliceDir)) {
+            New-Item -Path $sliceDir -ItemType Directory -Force | Out-Null
+        }
+
+        $idx = 0
+        foreach ($r in $cfg.Ranges) {
+            $idx++
+            $s = ($r.Start -replace ':', '')
+            $e = ($r.End -replace ':', '')
+            $outName = "${videoBase}_[$s]_[$e]"
+            $outPath = Join-Path $sliceDir "$outName$videoExt"
+            $finalPath = & $script:fnResolveFileConflict $outPath
+
+            & $script:fnWriteLog "[$($done+1)/$totalSlices] $($video.Name): $($r.Start) -> $($r.End)" -Type Info
+
+            # 用流复制(快速模式)切片，无损且最快
+            $ffArgs = @("-ss", $r.StartSec, "-to", $r.EndSec, "-i", "`"$videoPath`"", "-c", "copy", "-avoid_negative_ts", "make_zero", "`"$finalPath`"")
+            & $script:fnWriteLog "execute: `"$script:FFmpegPath`" $($ffArgs -join ' ')" -Type Cmd
+
+            try {
+                $process = Start-Process -FilePath $script:FFmpegPath -ArgumentList $ffArgs -Wait -NoNewWindow -PassThru
+                if ($process.ExitCode -eq 0) {
+                    & $script:fnWriteLog "  OK -> $(Split-Path $finalPath -Leaf)" -Type Success
+                    $success++
+                }
+                else {
+                    & $script:fnWriteLog "  失败, ffmpeg 退出码: $($process.ExitCode)" -Type Error
+                    $failed++
+                }
+            }
+            catch {
+                & $script:fnWriteLog "  执行异常: $_" -Type Error
+                $failed++
+            }
+            $done++
+            $percent = [math]::Round($done / $totalSlices * 100)
+            $script:pgbProgress.Value = $percent
+            $script:txtProgress.Text = "$done/$totalSlices"
+        }
+    }
+
+    $finalType = if ($failed -eq 0) { "Success" } else { "Warning" }
+    & $script:fnWriteLog "========== 批量切片完毕: 成功 $success, 失败 $failed ==========" -Type $finalType
+    $script:pgbProgress.Value = 100
+    $script:txtProgress.Text = if ($failed -eq 0) { "全部完成" } else { "部分失败" }
+}
+
 # ---------- 文件名冲突处理 ----------
 function Resolve-FileConflict {
     param([string]$Path)
@@ -897,12 +1167,13 @@ function Resolve-FileConflict {
 # ---------- 主执行入口 ----------
 function Invoke-Execute {
     if ($script:IsRunning) { return }
-    if (-not $script:SelectedFile) {
-        & $script:fnWriteLog "请先选择视频文件" -Type Warning
-        return
-    }
     if (-not $script:FFmpegPath) {
         & $script:fnWriteLog "未找到 ffmpeg.exe，请放入 lib 目录" -Type Error
+        return
+    }
+    # 单切(音频/视频)模式需要选中单个视频文件；批量切片模式走文件夹，无需 SelectedFile
+    if (-not $script:rdoBatch.IsChecked -and -not $script:SelectedFile) {
+        & $script:fnWriteLog "请先选择视频文件" -Type Warning
         return
     }
     $script:IsRunning = $true
@@ -910,7 +1181,10 @@ function Invoke-Execute {
     $script:pgbProgress.Value = 0
     $script:txtProgress.Text = "处理中..."
     try {
-        if ($script:rdoAudio.IsChecked) {
+        if ($script:rdoBatch.IsChecked) {
+            & $script:fnExecuteBatchSlice
+        }
+        elseif ($script:rdoAudio.IsChecked) {
             & $script:fnExecuteAudioExtract
         }
         else {
@@ -1185,6 +1459,10 @@ $script:fnConvertToTimeString = (Get-Command ConvertTo-TimeString).ScriptBlock
 $script:fnGetDuration = (Get-Command Get-Duration).ScriptBlock
 $script:fnExecuteAudioExtract = (Get-Command Execute-AudioExtract).ScriptBlock
 $script:fnExecuteVideoExtract = (Get-Command Execute-VideoExtract).ScriptBlock
+$script:fnExecuteBatchSlice = (Get-Command Execute-BatchSlice).ScriptBlock
+$script:fnSelectBatchFolder = (Get-Command Select-BatchFolder).ScriptBlock
+$script:fnParseBatchConfig = (Get-Command Parse-BatchConfig).ScriptBlock
+$script:fnFindVideoByName = (Get-Command Find-VideoByName).ScriptBlock
 $script:fnResolveFileConflict = (Get-Command Resolve-FileConflict).ScriptBlock
 $script:fnWriteLog = (Get-Command Write-ToolLog).ScriptBlock
 $script:fnGetScaleFilter = (Get-Command Get-ScaleFilter).ScriptBlock
@@ -1203,6 +1481,9 @@ $ui.FindName("BtnBrowseOutput").Add_Click({ & $script:fnSelectOutputDir })
 
 $script:rdoAudio.Add_Checked({ & $script:fnSwitchMode; & $script:fnUpdatePreview })
 $script:rdoVideo.Add_Checked({ & $script:fnSwitchMode })
+$script:rdoBatch.Add_Checked({ & $script:fnSwitchMode })
+
+$ui.FindName("BtnBatchBrowse").Add_Click({ & $script:fnSelectBatchFolder })
 
 $script:cmbAudioFormat.Add_SelectionChanged({ & $script:fnUpdatePreview })
 $script:cmbAudioQuality.Add_SelectionChanged({ & $script:fnUpdatePreview })

@@ -681,12 +681,33 @@ function Get-EncodeArgs {
             $srcLong = [math]::Max($Info.Width, $Info.Height)
             $target = [math]::Min($res, $srcLong)
             if ($target % 2 -ne 0) { $target -= 1 }
+            $scaled = $false
             if ($Info.Width -ge $Info.Height) {
-                if ($target -lt $Info.Width) { $ffArgs += @('-vf', "scale=$target`:-2") }
+                if ($target -lt $Info.Width) {
+                    $ffArgs += @('-vf', "scale=$target`:-2")
+                    & $script:fnAddVsLog ("  缩放: {0}x{1} -> {2}x?" -f $Info.Width, $Info.Height, $target) 'Info'
+                    $scaled = $true
+                }
             }
             else {
-                if ($target -lt $Info.Height) { $ffArgs += @('-vf', "scale=-2`:$target") }
+                if ($target -lt $Info.Height) {
+                    $ffArgs += @('-vf', "scale=-2`:$target")
+                    & $script:fnAddVsLog ("  缩放: {0}x{1} -> ?x{2}" -f $Info.Width, $Info.Height, $target) 'Info'
+                    $scaled = $true
+                }
             }
+            # ★ 透明日志: 指定了目标分辨率却没缩放, 必须说明原因, 避免"悄无声息没缩"的困惑
+            if (-not $scaled) {
+                if ($srcLong -le $res) {
+                    & $script:fnAddVsLog ("  未缩放: 源长边 $srcLong ≤ 目标 $res (不升频), 保持原分辨率" ) 'Info'
+                }
+                else {
+                    & $script:fnAddVsLog ("  未缩放: 目标 $res 经向下取整后未小于源尺寸, 保持原分辨率" ) 'Info'
+                }
+            }
+        }
+        else {
+            & $script:fnAddVsLog ("  分辨率=原分辨率(未指定缩放), 仅重编码压缩" ) 'Info'
         }
     }
 
@@ -1110,14 +1131,15 @@ $xaml = @'
         </StackPanel>
         <StackPanel Grid.Row="1" Orientation="Horizontal">
           <TextBlock Text="分辨率:" Foreground="#CCCCCC" VerticalAlignment="Center" Margin="0,0,4,0"/>
-          <ComboBox x:Name="CmbRes" SelectedIndex="0" Width="110" Height="26"
-                    Background="#2D2D2D" Foreground="#000000" BorderBrush="#555">
+          <ComboBox x:Name="CmbRes" SelectedIndex="0" Width="150" Height="26"
+                    IsEditable="True" Background="#2D2D2D" Foreground="#000000" BorderBrush="#555">
             <ComboBoxItem Content="原分辨率" Foreground="#000000"/>
-            <ComboBoxItem Content="2160p (4K)" Foreground="#000000"/>
-            <ComboBoxItem Content="1080p" Foreground="#000000"/>
-            <ComboBoxItem Content="720p" Foreground="#000000"/>
-            <ComboBoxItem Content="480p" Foreground="#000000"/>
+            <ComboBoxItem Content="4K (长边3840)" Foreground="#000000"/>
+            <ComboBoxItem Content="1080p (长边1920)" Foreground="#000000"/>
+            <ComboBoxItem Content="720p (长边1280)" Foreground="#000000"/>
+            <ComboBoxItem Content="480p (长边854)" Foreground="#000000"/>
           </ComboBox>
+          <TextBlock Text="选预设=标准分辨率; 输入数字=该长边像素(如 720 即缩到 720 宽)" Foreground="#888888" FontSize="11" VerticalAlignment="Center" Margin="6,0,0,0"/>
           <TextBlock Text="音频:" Foreground="#CCCCCC" VerticalAlignment="Center" Margin="12,0,4,0"/>
           <ComboBox x:Name="CmbACodec" SelectedIndex="1" Width="120" Height="26"
                     Background="#2D2D2D" Foreground="#000000" BorderBrush="#555">
@@ -1437,7 +1459,15 @@ $ui.FindName("BtnStart").Add_Click({
         $script:EncCRF = [int]($script:cmbCRF.SelectedItem.Content)
         $script:EncDepth = if ($script:cmbDepth.SelectedIndex -eq 1) { 10 } else { 8 }
         $script:EncRes = switch ($script:cmbRes.SelectedIndex) {
-            0 { 0 } 1 { 3840 } 2 { 1920 } 3 { 1280 } 4 { 854 } default { 0 }
+            0 { 0 } 1 { 3840 } 2 { 1920 } 3 { 1280 } 4 { 854 }
+            default {
+                # 下拉框可编辑: 直接输入数字即作为「目标长边像素」精确生效
+                # (例如输入 720 -> 长边 720, 横屏输出 720x405; 与预设 720p=1280 区分)
+                $txt = ''
+                try { $txt = [string]$script:cmbRes.Text } catch { }
+                $txt = ($txt -replace '[^\d]', '').Trim()
+                if ($txt -match '^\d+$') { [int]$txt } else { 0 }
+            }
         }
         $script:EncACodec = switch ($script:cmbACodec.SelectedIndex) {
             0 { 'copy' } 1 { 'aac128' } 2 { 'aac192' } 3 { 'aac256' } 4 { 'mp3192' } 5 { 'none' } default { 'aac192' }
@@ -1445,6 +1475,16 @@ $ui.FindName("BtnStart").Add_Click({
         $script:EncPreset = switch ($script:cmbPreset.SelectedIndex) {
             0 { 'fast' } 1 { 'medium' } 2 { 'slow' } default { 'medium' }
         }
+        # ★ 参数确认日志: 把下拉框的「实际选中项文本」与换算值一起打印,
+        #   便于核对(尤其是分辨率)选择是否被正确读取。若日志里的换算值与
+        #   你选的不符, 说明读取环节有问题; 若相符但输出没变, 看 execute 命令里有没有 -vf scale。
+        $resName = ''
+        try {
+            if ($script:cmbRes.SelectedItem) { $resName = [string]$script:cmbRes.SelectedItem.Content }
+            else { $resName = [string]$script:cmbRes.Text }
+        } catch { }
+        & $script:fnAddVsLog ("参数确认: 编码={0} CRF={1} 色深={2} 分辨率=[{3} -> 目标长边 {4}px] 音频={5} 速度={6}" -f `
+                $script:EncVCodec, $script:EncCRF, $script:EncDepth, $resName, $script:EncRes, $script:EncACodec, $script:EncPreset) 'Info'
     }
     else {
         # 找到选中的场景
@@ -1507,7 +1547,7 @@ $script:rdoS4 = $ui.FindName("RdoS4")
 
 # ========== 返回或显示 ==========
 if ($Global:MainWindow) {
-    & $script:fnWriteLog "VideoSlim v1.6 已加载 (TagFix+进度日志)" -Type Success
+    & $script:fnWriteLog "VideoSlim v1.9 已加载 (未缩放原因透明日志)" -Type Success
     return $ui
 }
 else {
