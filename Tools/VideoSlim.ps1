@@ -66,6 +66,9 @@ $script:EncOutFormat  = 1
 $script:EncAllAudio   = $false
 $script:EncAllSubs    = $false
 $script:EncCopyAudio  = $false
+# 2-pass 目标体积压缩(场景⑥)
+$script:EncTwoPass    = $false
+$script:EncTargetGB   = 0.0
 $script:SlimPct       = 0
 $script:SlimProgressFile = ''
 # 进度日志节流用: 上次打印的百分比 / 上次打印时间 / 本次任务开始时间
@@ -666,13 +669,21 @@ function Test-NvencCodec {
 # $Ctx: 依赖/配置容器(可能在独立 Runspace 中运行, 不能依赖 $script:)
 # $ProgressFile: 若指定, 加入 -progress 让 ffmpeg 输出机器可读进度, 用于计算百分比
 function Get-EncodeArgs {
-    param($Info, [string]$OutPath, $Ctx, [string]$ProgressFile)
+    param($Info, [string]$OutPath, $Ctx, [string]$ProgressFile,
+          [string]$PassMode = '', [string]$PassLogFile = '', [double]$TargetKbps = 0)
     if (-not $Ctx) { $Ctx = $script:Ctx }
     $cfg = $Ctx.Config
 
     $outExt = [System.IO.Path]::GetExtension($OutPath).ToLower()
+    $is2Pass = ($PassMode -eq '1' -or $PassMode -eq '2')
 
-    if ($cfg.EncUseCustom) {
+    if ($is2Pass) {
+        # 2-pass 强制 x265(CPU) + 原分辨率 + 沿用源色深 + AAC128(保证 passlog 机制可用且不糊)
+        $vcodec = 'libx265'; $crf = 0
+        $depth = if ($Info.Depth -match '10') { 10 } else { 8 }
+        $res = 0; $audio = 'aac128'
+    }
+    elseif ($cfg.EncUseCustom) {
         $vcodec = $cfg.EncVCodec
         $crf    = $cfg.EncCRF
         $depth  = $cfg.EncDepth
@@ -742,7 +753,13 @@ function Get-EncodeArgs {
     }
     else {
         $ffArgs += @('-c:v', $vcodecUsed)
-        if ($isNvenc) {
+        if ($is2Pass) {
+            # ★ 2-pass ABR: 用 -b:v 目标码率 + -pass 1/2 + 唯一 passlog 前缀
+            $pix = if ($depth -ge 10) { 'yuv420p10le' } else { 'yuv420p' }
+            $ffArgs += @('-preset', $cfg.EncPreset, '-b:v', ("{0}k" -f [int]$TargetKbps),
+                         '-pass', $PassMode, '-passlogfile', "`"$PassLogFile`"", '-pix_fmt', $pix)
+        }
+        elseif ($isNvenc) {
             # ★ 显卡(NVENC)参数与 CPU 软编码不同:
             #   - 不用 -crf, 而是 -rc vbr -cq N (CQ 模式, 效果类似 CRF)
             #   - -preset 用 p1~p7, 不是 fast/medium/slow
@@ -819,18 +836,24 @@ function Get-EncodeArgs {
         }
     }
 
-    switch ($audio) {
-        'copy'   { $ffArgs += @('-c:a', 'copy') }
-        'aac128' { $ffArgs += @('-c:a', 'aac', '-b:a', '128k') }
-        'aac192' { $ffArgs += @('-c:a', 'aac', '-b:a', '192k') }
-        'aac256' { $ffArgs += @('-c:a', 'aac', '-b:a', '256k') }
-        'mp3192' { $ffArgs += @('-c:a', 'libmp3lame', '-b:a', '192k') }
-        'none'   { $ffArgs += @('-an') }
-        default  { $ffArgs += @('-c:a', 'aac', '-b:a', '192k') }
+    # pass1 只分析视频, 不编码音频/字幕(输出 NUL)
+    if ($PassMode -eq '1') {
+        $ffArgs += @('-an')
+    }
+    else {
+        switch ($audio) {
+            'copy'   { $ffArgs += @('-c:a', 'copy') }
+            'aac128' { $ffArgs += @('-c:a', 'aac', '-b:a', '128k') }
+            'aac192' { $ffArgs += @('-c:a', 'aac', '-b:a', '192k') }
+            'aac256' { $ffArgs += @('-c:a', 'aac', '-b:a', '256k') }
+            'mp3192' { $ffArgs += @('-c:a', 'libmp3lame', '-b:a', '192k') }
+            'none'   { $ffArgs += @('-an') }
+            default  { $ffArgs += @('-c:a', 'aac', '-b:a', '192k') }
+        }
     }
 
-    # 字幕/附件编码器(仅在勾选保留字幕时才有对应映射)
-    if ($cfg.EncAllSubs -and -not $script:LastSubsSkipped) {
+    # 字幕/附件编码器(pass1 跳过)
+    if ($PassMode -ne '1' -and $cfg.EncAllSubs -and -not $script:LastSubsSkipped) {
         if ($outExt -eq '.mkv') {
             # 原样复制: ASS 特效与字体附件完整保留
             $ffArgs += @('-c:s', 'copy', '-c:t', 'copy')
@@ -844,8 +867,14 @@ function Get-EncodeArgs {
         }
     }
 
-    if ($OutPath.ToLower().EndsWith('.mp4')) { $ffArgs += @('-movflags', '+faststart') }
-    $ffArgs += "`"$OutPath`""
+    if ($PassMode -eq '1') {
+        # pass1 只写 passlog, 不产出视频文件
+        $ffArgs += @('-f', 'null', 'NUL')
+    }
+    else {
+        if ($OutPath.ToLower().EndsWith('.mp4')) { $ffArgs += @('-movflags', '+faststart') }
+        $ffArgs += "`"$OutPath`""
+    }
     return $ffArgs
 }
 
@@ -922,8 +951,16 @@ function Start-Slim {
     $script:SlimFailed  = 0
     $script:SlimSaved   = [double]0
     $script:SlimAbort   = $false
+    # 2-pass 状态
+    $script:SlimTwoPass = [bool]$script:EncTwoPass
+    $script:SlimTargetGB = [double]$script:EncTargetGB
+    $script:SlimPass    = 0
+    $script:SlimPassLog = ''
+    $script:SlimTargetKbps = 0
+    $script:SlimInfo    = $null
 
-    & $script:fnAddVsLog "========== 开始视频瘦身 (共 $($files.Count) 个) ==========" 'Info'
+    $modeNote = if ($script:SlimTwoPass) { " [2-pass 目标 $($script:SlimTargetGB)GB]" } else { "" }
+    & $script:fnAddVsLog "========== 开始视频瘦身 (共 $($files.Count) 个)$modeNote ==========" 'Info'
     & $script:fnStepSlim
     $script:BgTimer.Start()
 }
@@ -972,6 +1009,34 @@ function Step-Slim {
                 $script:SlimProgressFile = ''
             }
 
+            # ★ 2-pass: pass1(exiting) 成功 -> 不结算文件, 启动同文件的 pass2
+            if ($script:SlimTwoPass -and $script:SlimPass -eq 1) {
+                $passLogCheck = $script:SlimPassLog + '-0.log'
+                if ($code -eq 0 -and (Test-Path -LiteralPath $passLogCheck)) {
+                    & $script:fnAddVsLog ("  pass1 分析完成 (目标视频码率 $([int]$script:SlimTargetKbps)kbps), 启动 pass2...") 'Info'
+                    $script:SlimPass = 2
+                    # pass2 用新的进度文件, 重置进度与节流, 使百分比从 0 开始
+                    $script:SlimProgressFile = Join-Path ([IO.Path]::GetTempPath()) ("vslim_prog_{0}_{1}p2.txt" -f $PID, $script:SlimIdx)
+                    Remove-Item -LiteralPath $script:SlimProgressFile -Force -ErrorAction SilentlyContinue
+                    $script:SlimPct = 0
+                    $script:SlimLoggedPct = -100
+                    $script:SlimLogTime = Get-Date
+                    $ffArgs2 = & $script:fnGetEncodeArgs -Info $script:SlimInfo -OutPath $outPath -Ctx $script:Ctx -ProgressFile $script:SlimProgressFile -PassMode '2' -PassLogFile $script:SlimPassLog -TargetKbps $script:SlimTargetKbps
+                    & $script:fnAddVsLog ("execute(pass2): `"$script:FFmpegPath`" " + ($ffArgs2 -join ' ')) 'Cmd'
+                    $script:SlimProc = & $script:fnStartAsyncProc -Exe $script:FFmpegPath -ArgLine ($ffArgs2 -join ' ')
+                    return
+                }
+                else {
+                    & $script:fnAddVsLog "  失败: pass1 分析未完成 (退出码 $code)" 'Error'
+                    $script:SlimFailed++
+                    $script:SlimDone++
+                    & $script:fnUpdateVsProgress $script:SlimDone $script:SlimTotal
+                    # 清理 passlog
+                    Remove-Item -Path ($script:SlimPassLog + '*') -Force -ErrorAction SilentlyContinue
+                    return
+                }
+            }
+
             if ($code -eq 0 -and (Test-Path -LiteralPath $outPath)) {
                 $newSize = (Get-Item -LiteralPath $outPath).Length
                 $saved = $srcSize - $newSize
@@ -984,6 +1049,11 @@ function Step-Slim {
                 }
                 & $script:fnAddVsLog ("  OK: " + (& $script:fnFormatSize $srcSize) + ' -> ' + (& $script:fnFormatSize $newSize) + " (压缩到 $pct%$cost)") 'Success'
                 $script:SlimSuccess++
+                # 2-pass: pass2 结束后清理本文件的 passlog
+                if ($script:SlimTwoPass -and $script:SlimPassLog) {
+                    Remove-Item -Path ($script:SlimPassLog + '*') -Force -ErrorAction SilentlyContinue
+                    $script:SlimPassLog = ''
+                }
 
                 if (-not $script:EncKeepSource -and $f) {
                     Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
@@ -1033,8 +1103,31 @@ function Step-Slim {
         Remove-Item -LiteralPath $script:SlimProgressFile -Force -ErrorAction SilentlyContinue
 
         & $script:fnAddVsLog "[$script:SlimIdx/$script:SlimTotal] $(Split-Path $f.FullName -Leaf) -> $(Split-Path $outPath -Leaf)" 'Info'
-        $ffArgs = & $script:fnGetEncodeArgs -Info $info -OutPath $outPath -Ctx $script:Ctx -ProgressFile $script:SlimProgressFile
-        & $script:fnAddVsLog ("execute: `"$script:FFmpegPath`" " + ($ffArgs -join ' ')) 'Cmd'
+
+        # ★ 2-pass: 按本文件时长/分辨率反算目标码率, 生成 pass1 参数(分析)
+        if ($script:SlimTwoPass) {
+            $r = & $script:fnCalcTargetBitrate -TargetGB $script:SlimTargetGB -Info $info
+            if (-not $r) {
+                & $script:fnAddVsLog "  失败: 无法反算码率(时长信息不足)" 'Error'
+                $script:SlimFailed++
+                $script:SlimDone++
+                & $script:fnUpdateVsProgress $script:SlimDone $script:SlimTotal
+                continue
+            }
+            $script:SlimTargetKbps = $r.VideoKbps
+            $script:SlimPassLog = Join-Path ([IO.Path]::GetTempPath()) ("vslim_2p_{0}_{1}" -f $PID, $script:SlimIdx)
+            Remove-Item -Path ($script:SlimPassLog + '*') -Force -ErrorAction SilentlyContinue
+            $script:SlimPass = 1
+            $script:SlimInfo = $info
+            & $script:fnAddVsLog ("  2-pass 目标 $($script:SlimTargetGB)GB -> 视频码率 $([int]$r.VideoKbps)kbps, CRF≈$($r.RecCRF), $($r.Depth)bit (pass1/2)") 'Info'
+            $ffArgs = & $script:fnGetEncodeArgs -Info $info -OutPath $outPath -Ctx $script:Ctx -ProgressFile $script:SlimProgressFile -PassMode '1' -PassLogFile $script:SlimPassLog -TargetKbps $script:SlimTargetKbps
+            & $script:fnAddVsLog ("execute(pass1): `"$script:FFmpegPath`" " + ($ffArgs -join ' ')) 'Cmd'
+        }
+        else {
+            $script:SlimPass = 0
+            $ffArgs = & $script:fnGetEncodeArgs -Info $info -OutPath $outPath -Ctx $script:Ctx -ProgressFile $script:SlimProgressFile
+            & $script:fnAddVsLog ("execute: `"$script:FFmpegPath`" " + ($ffArgs -join ' ')) 'Cmd'
+        }
 
         # 若因容器限制自动换了编码器(如 WebM 不支持 H.264), 明确告知
         if ($script:LastVCodecAdapted) {
@@ -1213,6 +1306,12 @@ $xaml = @'
                        Foreground="#FFFFFF" VerticalAlignment="Center" Width="230"/>
           <TextBlock Text="自行指定编码器 / CRF / 色深 / 分辨率 / 音频" Foreground="#888888"
                      FontSize="11" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+          <RadioButton x:Name="RdoTwoPass" GroupName="Scene" Content="⑥ 按目标体积 · x265 2-pass"
+                       Foreground="#80DEEA" VerticalAlignment="Center" Width="230" FontWeight="Bold"/>
+          <TextBlock Text="精确命中目标体积（用上方「目标体积」框），原分辨率+10bit 保清晰；MKV 保字幕"
+                     Foreground="#80DEEA" FontSize="11" VerticalAlignment="Center" TextWrapping="Wrap"/>
         </StackPanel>
       </StackPanel>
     </Border>
@@ -1613,6 +1712,19 @@ $ui.FindName("BtnStart").Add_Click({
     $script:EncAllAudio   = [bool]$script:chkAllAudio.IsChecked
     $script:EncAllSubs    = [bool]$script:chkAllSubs.IsChecked
     $script:EncCopyAudio  = [bool]$script:chkCopyAudio.IsChecked
+    $script:EncTwoPass    = [bool]$script:rdoTwoPass.IsChecked
+
+    if ($script:EncTwoPass) {
+        $gb = 0.0
+        if (-not [double]::TryParse($script:txtTargetGB.Text.Trim(), [ref]$gb) -or $gb -le 0) {
+            & $script:fnAddVsLog "2-pass 模式需要有效目标体积(GB)，请在上方「目标体积」框输入" 'Error'
+            return
+        }
+        $script:EncTargetGB  = $gb
+        $script:EncOutFormat = 2       # 强制 MKV: 保 PGS 字幕 + x265 passlog 稳定
+        $script:EncCopyAudio = $false  # 强制 AAC128, 与反算预留一致
+        & $script:fnAddVsLog "2-pass 模式: 目标 $gb GB, 强制 MKV + AAC128 + 原分辨率 + 沿用源色深" 'Info'
+    }
 
     if ($script:EncUseCustom) {
         # 4/5 = 显卡(NVENC)编码, 速度远快于 CPU 软编码
@@ -1652,6 +1764,11 @@ $ui.FindName("BtnStart").Add_Click({
                 $script:EncVCodec, $script:EncCRF, $script:EncDepth, $resName, $script:EncRes, $script:EncACodec, $script:EncPreset) 'Info'
     }
     else {
+        if ($script:EncTwoPass) {
+            # 2-pass 保持原分辨率, 不存在升频, 跳过场景可达性校验
+            $script:EncScenario = 1
+        }
+        else {
         # 找到选中的场景
         $idx = 1
         if ($script:rdoS2.IsChecked) { $idx = 1 }
@@ -1666,6 +1783,7 @@ $ui.FindName("BtnStart").Add_Click({
         if ($script:CurrentInfo -and $srcLong -lt $script:Scenarios[$idx].MinSrcLong) {
             & $script:fnAddVsLog "所选场景不可达：源长边 $srcLong 不足（需要 ≥ $($script:Scenarios[$idx].MinSrcLong)），不做升频，请换场景或用自定义参数" 'Error'
             return
+        }
         }
     }
 
@@ -1697,6 +1815,8 @@ $ui.FindName("BtnStart").Add_Click({
     $c.EncAllAudio  = $script:EncAllAudio
     $c.EncAllSubs   = $script:EncAllSubs
     $c.EncCopyAudio = $script:EncCopyAudio
+    $c.EncTwoPass   = $script:EncTwoPass
+    $c.EncTargetGB  = $script:EncTargetGB
     $script:Ctx.Sync.Stop = $false
 
     & $script:fnAddVsLog "===== 开始视频瘦身任务 =====" 'Info'
@@ -1709,10 +1829,11 @@ $script:rdoS1 = $ui.FindName("RdoS1")
 $script:rdoS2 = $ui.FindName("RdoS2")
 $script:rdoS3 = $ui.FindName("RdoS3")
 $script:rdoS4 = $ui.FindName("RdoS4")
+$script:rdoTwoPass = $ui.FindName("RdoTwoPass")
 
 # ========== 返回或显示 ==========
 if ($Global:MainWindow) {
-    & $script:fnWriteLog "VideoSlim v1.9 已加载 (未缩放原因透明日志)" -Type Success
+    & $script:fnWriteLog "VideoSlim v2.0 已加载 (场景⑥ 2-pass 目标体积压缩)" -Type Success
     return $ui
 }
 else {
