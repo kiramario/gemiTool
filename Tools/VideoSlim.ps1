@@ -301,6 +301,8 @@ function Get-VideoInfo {
         Path = $Path; Name = ''; SizeBytes = 0; DurationSec = 0; DurationStr = '00:00:00'
         VCodecRaw = ''; VCodec = '未知'; Width = 0; Height = 0; VBitrateKbps = 0; PixFmt = ''; Depth = '未知'
         ACodecRaw = ''; ACodec = '未知'; ABitrateKbps = 0; TotalBitrateKbps = 0
+        # 第一层诊断字段
+        FrameRate = ''; Profile = ''; AudioChannels = 0; SubCount = 0; SubDescs = ''
     }
     $fi = Get-Item -LiteralPath $Path
     $info.Name = $fi.Name
@@ -337,6 +339,14 @@ function Get-VideoInfo {
                     if ($vs.bit_rate) { $info.VBitrateKbps = [double]$vs.bit_rate / 1000 }
                     elseif ($vs.avg_frame_rate) { $info.VBitrateKbps = 0 }
                     if ($vs.pix_fmt) { $info.PixFmt = $vs.pix_fmt; $info.Depth = & $fnDepth $vs.pix_fmt }
+                    # 第一层: Profile 与帧率
+                    if ($vs.profile) { $info.Profile = [string]$vs.profile }
+                    $fr = [string]$vs.r_frame_rate
+                    if (-not $fr) { $fr = [string]$vs.avg_frame_rate }
+                    if ($fr -match '^(\d+)/(\d+)$' -and [double]$Matches[2] -gt 0) {
+                        $info.FrameRate = [math]::Round([double]$Matches[1] / [double]$Matches[2], 3).ToString()
+                    }
+                    elseif ($fr -match '^\d+(\.\d+)?$') { $info.FrameRate = $fr }
                     # 视频码率缺失时用 总码率-音频码率 估算
                     if ($info.VBitrateKbps -eq 0 -and $info.TotalBitrateKbps -gt 0) {
                         $info.VBitrateKbps = $info.TotalBitrateKbps
@@ -344,11 +354,25 @@ function Get-VideoInfo {
                 }
                 $as = $data.streams | Where-Object { $_.codec_type -eq 'audio' } | Select-Object -First 1
                 if ($as) {
-                    $info.ACodecRaw = $as.codec_name; $info.ACodec = Get-CodecName $as.codec_name
+                    $info.ACodecRaw = $as.codec_name; $info.ACodec = & $fnCodec $as.codec_name
                     if ($as.bit_rate) { $info.ABitrateKbps = [double]$as.bit_rate / 1000 }
+                    if ($as.channels) { $info.AudioChannels = [int]$as.channels }
                 }
                 elseif ($info.VBitrateKbps -gt 0 -and $info.TotalBitrateKbps -gt $info.VBitrateKbps) {
                     $info.ABitrateKbps = $info.TotalBitrateKbps - $info.VBitrateKbps
+                }
+                # 第一层: 字幕流统计(不扫全片, 只取条数/语言/类型)
+                $subs = @($data.streams | Where-Object { $_.codec_type -eq 'subtitle' })
+                $info.SubCount = $subs.Count
+                if ($subs.Count -gt 0) {
+                    $subList = @()
+                    foreach ($sb in $subs) {
+                        $lang = ''
+                        if ($sb.tags -and $sb.tags.language) { $lang = [string]$sb.tags.language }
+                        $sc = [string]$sb.codec_name
+                        $subList += ("{0}/{1}" -f $(if ($lang) { $lang } else { 'und' }), $sc)
+                    }
+                    $info.SubDescs = ($subList -join ', ')
                 }
 
                 if ($info.DurationSec -gt 0) {
@@ -450,9 +474,31 @@ function Format-VideoInfo {
     $vMark = if ($Info.VideoEstimated) { '≈' } else { '' }
     $aTxt = if ($Info.ABitrateKbps -gt 0) { $aMark + [math]::Round($Info.ABitrateKbps) + 'kbps' } else { '—' }
     $vTxt = if ($Info.VBitrateKbps -gt 0) { $vMark + [math]::Round($Info.VBitrateKbps) + 'kbps' } else { '—' }
-    $lines += ("`t> 音频：" + $Info.ACodec + ' ' + $aTxt + $audioSize)
-    $lines += ("`t> 视频：" + $Info.VCodec + ' ' + $vTxt + ' CRF— ' + $Info.Depth)
-    $lines += ('分辨率：' + $Info.Width + 'x' + $Info.Height)
+    $lines += ("`t> 音频：" + $Info.ACodec + ' ' + $aTxt + ' ' + $Info.AudioChannels + 'ch' + $audioSize)
+    $prof = if ($Info.Profile) { ' / ' + $Info.Profile } else { '' }
+    $lines += ("`t> 视频：" + $Info.VCodec + ' ' + $vTxt + ' CRF— ' + $Info.Depth + $prof)
+    $resExtra = ''
+    if ($Info.FrameRate) { $resExtra = ' · ' + $Info.FrameRate + 'fps' }
+    $lines += ('分辨率：' + $Info.Width + 'x' + $Info.Height + $resExtra)
+    if ($Info.SubCount -gt 0) {
+        $lines += ('字幕：' + $Info.SubCount + ' 条（' + $Info.SubDescs + '）')
+    }
+    else {
+        $lines += ('字幕：无')
+    }
+    # ---- 体积诊断结论 ----
+    $lines += ''
+    $mins = if ($Info.DurationSec -gt 0) { [math]::Round($Info.DurationSec / 60, 1) } else { 0 }
+    $mbps = if ($Info.TotalBitrateKbps -gt 0) { [math]::Round($Info.TotalBitrateKbps / 1000, 2) } else { 0 }
+    $sizeGB = [math]::Round($Info.SizeBytes / 1GB, 2)
+    $bMark = if ($Info.TotalEstimated) { '≈' } else { '' }
+    if ($mins -gt 0 -and $mbps -gt 0) {
+        $lines += ('诊断：时长 ' + $mins + ' 分钟 × 码率 ' + $bMark + $mbps + ' Mbps ≈ ' + $sizeGB + ' GB')
+        $lines += '      体积主因 = 时长 × 码率；字幕/音轨占比较小，压缩应优先调视频码率与分辨率。'
+    }
+    else {
+        $lines += ('诊断：文件 ' + $sizeGB + ' GB，时长/码率信息不足，无法定量分析。')
+    }
     return ($lines -join "`r`n")
 }
 
@@ -1046,7 +1092,7 @@ $xaml = @'
 
     <!-- 视频信息 -->
     <TextBlock Text="📋 视频信息" Foreground="#B0BEC5" Margin="0,4,0,2"/>
-    <TextBox x:Name="TxtInfo" Height="150" AcceptsReturn="True" IsReadOnly="True"
+    <TextBox x:Name="TxtInfo" Height="230" AcceptsReturn="True" IsReadOnly="True"
              TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
              Background="#161616" Foreground="#D4D4D4" BorderBrush="#455A64"
              FontFamily="Consolas" FontSize="12" Padding="6" Margin="0,0,0,10"
