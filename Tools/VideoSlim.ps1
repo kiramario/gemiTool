@@ -42,6 +42,7 @@ if (-not (Get-Command Write-ToolLog -ErrorAction SilentlyContinue)) {
 $script:FFmpegPath    = $null
 $script:FFprobePath   = $null
 $script:CurrentInfo   = $null
+$script:LastBitrateResult = $null
 $script:Abort         = $false
 $script:BgWorker      = $null
 $script:VideoExts     = @('.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v', '.ts', '.mpg', '.mpeg', '.3gp')
@@ -500,6 +501,67 @@ function Format-VideoInfo {
         $lines += ('诊断：文件 ' + $sizeGB + ' GB，时长/码率信息不足，无法定量分析。')
     }
     return ($lines -join "`r`n")
+}
+
+# ---------- 第二层: 按目标体积反算码率 ----------
+# 反算公式: 可用字节 = 目标GB×1GB×0.95(容器开销预留);
+#           总码率 = 可用字节×8/时长/1000;
+#           视频码率 = 总码率 − 音频预留(128k) − 字幕预留(每条约20k)
+function Calculate-TargetBitrate {
+    param([double]$TargetGB, $Info)
+    if (-not $Info -or $Info.DurationSec -le 0 -or $TargetGB -le 0) { return $null }
+
+    $targetBytes = $TargetGB * 1GB
+    $usableBytes = $targetBytes * 0.95
+    $totalKbps   = $usableBytes * 8 / $Info.DurationSec / 1000
+    $audioKbps   = 128
+    $subKbps     = if ($Info.SubCount -gt 0) { $Info.SubCount * 20 } else { 0 }
+    $videoKbps   = $totalKbps - $audioKbps - $subKbps
+    if ($videoKbps -lt 100) { $videoKbps = 100 }
+
+    # 码率→推荐CRF: 以 1920x1080 为基准的 x265 medium 经验表, 按像素归一化
+    # 取"表中首个 ≤ 归一化码率"的档位(保守, 保证体积不超)
+    $crfTable = @(
+        @{ CRF = 18; K = 8000 }, @{ CRF = 20; K = 5000 }, @{ CRF = 22; K = 3200 },
+        @{ CRF = 24; K = 2000 }, @{ CRF = 26; K = 1300 }, @{ CRF = 28; K = 850 },
+        @{ CRF = 32; K = 450 },  @{ CRF = 36; K = 250 },  @{ CRF = 40; K = 150 },
+        @{ CRF = 44; K = 90 }
+    )
+    $pxSrc = [double]($Info.Width * $Info.Height)
+    $pxRef = [double](1920 * 1080)
+    $normKbps = if ($pxSrc -gt 0) { $videoKbps * $pxRef / $pxSrc } else { $videoKbps }
+    $recCRF = 44
+    foreach ($e in $crfTable) {
+        if ($normKbps -ge $e.K) { $recCRF = $e.CRF; break }
+    }
+
+    $depth = 8
+    if ($Info.Depth -match '10') { $depth = 10 }
+
+    return @{
+        TargetGB  = $TargetGB
+        TotalKbps = $totalKbps
+        VideoKbps = $videoKbps
+        AudioKbps = $audioKbps
+        SubKbps   = $subKbps
+        RecCRF    = $recCRF
+        Depth     = $depth
+    }
+}
+
+# ---------- 第二层: 把反算结果一键填入自定义参数 ----------
+function Apply-BitrateToCustom {
+    param($Result)
+    if (-not $Result) { return }
+    $script:rdoCustom.IsChecked = $true
+    $script:cmbVCodec.SelectedIndex = 0                         # HEVC libx265
+    $crfValues = @(18, 20, 22, 24, 26, 28, 32, 36, 40, 44)
+    $crfIdx = [array]::IndexOf($crfValues, [int]$Result.RecCRF)
+    if ($crfIdx -ge 0) { $script:cmbCRF.SelectedIndex = $crfIdx }
+    $script:cmbDepth.SelectedIndex = if ($Result.Depth -ge 10) { 1 } else { 0 }
+    $script:cmbRes.SelectedIndex = 0                            # 原分辨率(不糊的关键)
+    $script:cmbOutFormat.SelectedIndex = 2                      # MKV(保 PGS 字幕)
+    & $script:fnAddVsLog ("已填入自定义参数: HEVC CRF $($Result.RecCRF) $($Result.Depth)bit 原分辨率 MKV (目标视频码率约 $([math]::Round($Result.VideoKbps))kbps)") 'Success'
 }
 
 # 根据源分辨率刷新 4 组场景的可用性
@@ -1095,8 +1157,28 @@ $xaml = @'
     <TextBox x:Name="TxtInfo" Height="230" AcceptsReturn="True" IsReadOnly="True"
              TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
              Background="#161616" Foreground="#D4D4D4" BorderBrush="#455A64"
-             FontFamily="Consolas" FontSize="12" Padding="6" Margin="0,0,0,10"
+             FontFamily="Consolas" FontSize="12" Padding="6" Margin="0,0,0,8"
              Text="请先选择一个视频文件"/>
+
+    <!-- 目标体积反算码率 -->
+    <Border Background="#1A2B30" CornerRadius="6" Padding="10,8" Margin="0,0,0,10">
+      <StackPanel>
+        <TextBlock Text="🎯 按目标体积反算码率" Foreground="#80DEEA" FontWeight="Bold" Margin="0,0,0,6"/>
+        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+          <TextBlock Text="目标体积:" Foreground="#CCCCCC" VerticalAlignment="Center" Margin="0,0,4,0"/>
+          <TextBox x:Name="TxtTargetGB" Width="60" Height="26" Text="1"
+                   Background="#2D2D2D" Foreground="#D4D4D4" BorderBrush="#555"
+                   VerticalContentAlignment="Center" TextAlignment="Center"/>
+          <TextBlock Text="GB" Foreground="#CCCCCC" VerticalAlignment="Center" Margin="4,0,10,0"/>
+          <Button x:Name="BtnCalcBitrate" Content="计算码率" Width="80" Height="26"
+                  Background="#006064" Foreground="White" BorderBrush="#006064" Margin="0,0,8,0"/>
+          <Button x:Name="BtnApplyBitrate" Content="填入自定义参数" Width="120" Height="26"
+                  Background="#2E7D32" Foreground="White" BorderBrush="#2E7D32"/>
+        </StackPanel>
+        <TextBlock x:Name="TxtBitrateResult" Text="选一个视频 → 输入目标体积 → 点「计算码率」，反算所需视频码率并推荐 CRF。"
+                   Foreground="#AAAAAA" FontSize="11" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
 
     <!-- 转换场景 -->
     <TextBlock Text="🎯 转换场景" Foreground="#B0BEC5" Margin="0,4,0,4"/>
@@ -1258,6 +1340,8 @@ $script:ui            = $ui
 $script:txtInput      = $ui.FindName("TxtInput")
 $script:txtOutDir     = $ui.FindName("TxtOutDir")
 $script:txtInfo       = $ui.FindName("TxtInfo")
+$script:txtTargetGB   = $ui.FindName("TxtTargetGB")
+$script:txtBitrateResult = $ui.FindName("TxtBitrateResult")
 $script:cmbVCodec     = $ui.FindName("CmbVCodec")
 $script:cmbCRF        = $ui.FindName("CmbCRF")
 $script:cmbDepth      = $ui.FindName("CmbDepth")
@@ -1333,6 +1417,8 @@ $script:fnGetBitDepth        = (Get-Command Get-BitDepth).ScriptBlock
 $script:fnGetVideoInfo       = (Get-Command Get-VideoInfo).ScriptBlock
 $script:fnCompleteInfo       = (Get-Command Complete-VideoInfo).ScriptBlock
 $script:fnFormatVideoInfo    = (Get-Command Format-VideoInfo).ScriptBlock
+$script:fnCalcTargetBitrate  = (Get-Command Calculate-TargetBitrate).ScriptBlock
+$script:fnApplyBitrateToCustom = (Get-Command Apply-BitrateToCustom).ScriptBlock
 $script:fnUpdateScenarios    = (Get-Command Update-Scenarios).ScriptBlock
 $script:fnShowInfo           = (Get-Command Show-Info).ScriptBlock
 $script:fnGetEncodeArgs      = (Get-Command Get-EncodeArgs).ScriptBlock
@@ -1434,6 +1520,39 @@ $ui.FindName("BtnBrowseInput").Add_Click({
 $ui.FindName("BtnBrowseOut").Add_Click({
     $p = & $script:fnSelectOutDir
     if ($p) { $script:txtOutDir.Text = $p }
+})
+
+# 目标体积反算: 计算所需码率
+$ui.FindName("BtnCalcBitrate").Add_Click({
+    if (-not $script:CurrentInfo) {
+        & $script:fnAddVsLog "请先选择一个视频文件（反算需要时长/分辨率）" 'Warning'
+        return
+    }
+    $gb = 0.0
+    $txt = $script:txtTargetGB.Text.Trim()
+    if (-not [double]::TryParse($txt, [ref]$gb) -or $gb -le 0) {
+        & $script:fnAddVsLog "目标体积必须是大于 0 的数字（GB）" 'Warning'
+        return
+    }
+    $r = & $script:fnCalcTargetBitrate -TargetGB $gb -Info $script:CurrentInfo
+    if (-not $r) {
+        & $script:fnAddVsLog "视频信息不足（时长为 0），无法反算" 'Error'
+        return
+    }
+    $script:LastBitrateResult = $r
+    $vKbps = [math]::Round($r.VideoKbps)
+    $script:txtBitrateResult.Text = ("目标 {0} GB → 总码率约 {1}kbps; 视频 {2}kbps (音频 {3}k + 字幕预留 {4}k)`n推荐: HEVC CRF {5} · {6}bit · 原分辨率 · MKV`n注: CRF 为经验估算, 精确命中体积请用 2-pass 模式。" -f `
+            $r.TargetGB, [math]::Round($r.TotalKbps), $vKbps, $r.AudioKbps, $r.SubKbps, $r.RecCRF, $r.Depth)
+    & $script:fnAddVsLog ("反算完成: 目标 {0}GB → 视频约 {1}kbps, 推荐 CRF {2}" -f $r.TargetGB, $vKbps, $r.RecCRF) 'Info'
+})
+
+# 目标体积反算: 一键填入自定义参数
+$ui.FindName("BtnApplyBitrate").Add_Click({
+    if (-not $script:LastBitrateResult) {
+        & $script:fnAddVsLog "请先点「计算码率」" 'Warning'
+        return
+    }
+    & $script:fnApplyBitrateToCustom -Result $script:LastBitrateResult
 })
 
 # 自定义参数面板：仅在选中「自定义」时启用
